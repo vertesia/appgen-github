@@ -1,107 +1,80 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveTokenServerUrl, normalizeServiceUrl, publishVersion } from './publish-version.mjs';
+import { normalizeServiceUrl, publishVersion } from './publish-version.mjs';
 
 const SHA = 'a'.repeat(40);
-
-function json(body, status = 200) {
-    return new Response(JSON.stringify(body), {
-        status,
-        headers: { 'Content-Type': 'application/json' },
-    });
-}
-
-function config(overrides = {}) {
-    return {
-        credential: 'sk-project-key',
-        appId: 'customer-portal',
-        commitSha: SHA,
-        serverUrl: 'https://api.vertesia.io',
-        tokenServerUrl: 'https://sts.vertesia.io',
-        waitForCompletion: true,
-        timeoutSeconds: 60,
-        pollIntervalSeconds: 1,
-        ...overrides,
-    };
-}
-
-test('derives matching production and preview token service origins', () => {
-    assert.equal(deriveTokenServerUrl('https://api.vertesia.io'), 'https://sts.vertesia.io');
-    assert.equal(deriveTokenServerUrl('https://api-preview.eu1.vertesia.io'), 'https://sts-preview.eu1.vertesia.io');
-    assert.throws(() => deriveTokenServerUrl('https://studio.example.com'), /provide it explicitly/);
+const json = (body, status = 200) => Response.json(body, { status });
+const config = (overrides = {}) => ({
+    credential: 'github-workflow-token', repository: 'example/app', appId: 'my-app', commitSha: SHA,
+    serverUrl: 'https://api.example.test', waitForCompletion: true, timeoutSeconds: 60, pollIntervalSeconds: 1,
+    ...overrides,
 });
 
-test('accepts HTTPS and loopback HTTP service origins only', () => {
-    assert.equal(normalizeServiceUrl('https://api.vertesia.io/', 'server-url'), 'https://api.vertesia.io');
-    assert.equal(normalizeServiceUrl('http://localhost:8091', 'server-url'), 'http://localhost:8091');
-    assert.throws(() => normalizeServiceUrl('http://api.example.com', 'server-url'), /must use HTTPS/);
-    assert.throws(() => normalizeServiceUrl('https://api.example.com/path', 'server-url'), /must be an origin/);
-});
-
-test('exchanges the API key, builds the exact commit, and waits for completion', async () => {
-    const requests = [];
-    const progress = [];
-    const responses = [
-        json({ token: 'short-lived-token' }),
-        json({ workflow_id: 'workflow-1', run_id: 'run-1', app_id: 'customer-portal' }),
-        json({ status: 'building', step: 'building app source', updated_at: '2026-10-19T00:00:00Z' }),
-        json({
-            status: 'completed',
-            step: 'completed',
-            app_id: 'customer-portal',
-            version_id: '20261019T000000000Z',
-            source_commit: SHA,
-            app_url: 'https://apps.example.com/customer-portal',
-            updated_at: '2026-10-19T00:00:01Z',
-        }),
-    ];
-    const result = await publishVersion(config(), {
-        fetch: async (url, init) => {
-            requests.push({ url: String(url), init });
-            return responses.shift();
-        },
-        sleep: async () => {},
-        onProgress: (value) => progress.push(value.status),
-    });
-
-    assert.equal(result.version_id, '20261019T000000000Z');
-    assert.deepEqual(progress, ['building', 'completed']);
-    assert.equal(requests[0].url, 'https://sts.vertesia.io/token/issue');
-    assert.equal(requests[0].init.headers.Authorization, 'Bearer sk-project-key');
-    assert.equal(requests[1].url, 'https://api.vertesia.io/api/v1/apps/customer-portal/builds');
-    assert.equal(requests[1].init.headers.Authorization, 'Bearer short-lived-token');
-    assert.equal(requests[1].init.headers['x-api-version'], '20260803');
-    assert.deepEqual(JSON.parse(requests[1].init.body), {
-        source_ref: SHA,
-        source_ref_type: 'commit',
-        trigger: 'git_push',
+test('creates a GitHub deployment and reads completion without sending credentials to Vertesia', async () => {
+    const calls = [];
+    const responses = [json({ id: 42, sha: SHA }), json([{ state: 'in_progress' }]),
+        json([{ state: 'success', description: 'Vertesia version: version-42', environment_url: 'https://app.example.test' }])];
+    const result = await publishVersion(config(), { fetch: async (url, init) => {
+        calls.push({ url, init }); return responses.shift();
+    }, sleep: async () => {} });
+    assert.equal(result.version_id, 'version-42');
+    assert.equal(result.status, 'completed');
+    assert.equal(result.deployment_id, 42);
+    assert.ok(calls.every(({ url, init }) => url.startsWith('https://api.github.com/repos/example/app/') &&
+        init.headers.Authorization === 'Bearer github-workflow-token' && init.redirect === 'error'));
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+        ref: SHA, task: 'vertesia:publish-version', auto_merge: false, required_contexts: [],
+        environment: 'vertesia-my-app', transient_environment: true, production_environment: false,
+        description: 'Build an immutable Vertesia app version',
+        payload: { vertesia: { app_id: 'my-app', server_url: 'https://api.example.test' } },
     });
 });
 
-test('can enqueue without polling', async () => {
-    const requests = [];
-    const result = await publishVersion(config({ credential: 'jwt-token', waitForCompletion: false }), {
-        fetch: async (url, init) => {
-            requests.push({ url: String(url), init });
-            return json({ workflow_id: 'workflow-1', run_id: 'run-1', app_id: 'customer-portal' });
-        },
+test('can request a build without waiting', async () => {
+    let count = 0;
+    const result = await publishVersion(config({ waitForCompletion: false }), {
+        fetch: async () => { count++; return json({ id: 42, sha: SHA }); },
     });
-
+    assert.equal(count, 1);
     assert.equal(result.status, 'queued');
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].init.headers.Authorization, 'Bearer jwt-token');
 });
 
-test('fails when Vertesia reports a failed build', async () => {
-    const responses = [
-        json({ workflow_id: 'workflow-1', run_id: 'run-1', app_id: 'customer-portal' }),
-        json({ status: 'failed', step: 'failed', error: 'bundle validation failed', updated_at: 'now' }),
-    ];
-    await assert.rejects(
-        publishVersion(config({ credential: 'jwt-token' }), {
-            fetch: async () => responses.shift(),
-            sleep: async () => {},
-        }),
-        /Version build failed: bundle validation failed/,
-    );
+test('rejects a deployment for another commit', async () => {
+    await assert.rejects(publishVersion(config(), { fetch: async () => json({ id: 42, sha: 'b'.repeat(40) }) }), /different commit/);
+});
+
+test('rejects non-GitHub repository paths before a request', async () => {
+    await assert.rejects(publishVersion(config({ repository: '../secret?token=leak' })), /owner\/name/);
+});
+
+test('reports build failure without treating request acceptance as success', async () => {
+    const responses = [json({ id: 42, sha: SHA }), json([{ state: 'failure', description: 'Build failed' }])];
+    await assert.rejects(publishVersion(config(), { fetch: async () => responses.shift() }), /Build failed/);
+});
+
+test('does not retry a deployment creation with an ambiguous error', async () => {
+    let count = 0;
+    await assert.rejects(publishVersion(config(), { fetch: async () => { count++; return json({}, 503); } }), /503/);
+    assert.equal(count, 1);
+});
+
+test('retries transient polling failures', async () => {
+    const responses = [json({ id: 42, sha: SHA }), json({}, 503), json([{ state: 'success' }])];
+    const result = await publishVersion(config(), { fetch: async () => responses.shift(), sleep: async () => {} });
+    assert.equal(result.status, 'completed');
+});
+
+test('times out when no webhook status arrives', async () => {
+    let now = 0;
+    let count = 0;
+    await assert.rejects(publishVersion(config({ timeoutSeconds: 2 }), {
+        fetch: async () => count++ === 0 ? json({ id: 42, sha: SHA }) : json([]),
+        now: () => now, sleep: async (ms) => { now += ms; },
+    }), /webhook delivery/);
+});
+
+test('validates service origins', () => {
+    assert.equal(normalizeServiceUrl('https://api.example.test/', 'server-url'), 'https://api.example.test');
+    assert.throws(() => normalizeServiceUrl('https://secret@api.example.test', 'server-url'), /credentials/);
+    assert.throws(() => normalizeServiceUrl('http://api.example.test', 'server-url'), /HTTPS/);
 });

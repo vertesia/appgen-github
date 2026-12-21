@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
-const API_VERSION = '20260803';
+const GITHUB_API_URL = 'https://api.github.com';
 const REQUEST_TIMEOUT_MS = 30_000;
 const RETRYABLE_PROGRESS_STATUSES = new Set([429, 500, 502, 503, 504]);
-const TERMINAL_STATUSES = new Set(['completed', 'failed']);
 
 export class HttpError extends Error {
     constructor(message, status) {
@@ -28,7 +27,7 @@ function parseBoolean(value, name) {
 }
 
 function parsePositiveInteger(value, name) {
-    if (!/^\d+$/.test(value) || Number(value) < 1) throw new Error(`Input ${name} must be a positive integer.`);
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error(`Input ${name} must be a positive integer.`);
     return Number(value);
 }
 
@@ -52,18 +51,6 @@ export function normalizeServiceUrl(value, name) {
     return url.origin;
 }
 
-export function deriveTokenServerUrl(serverUrl) {
-    const url = new URL(serverUrl);
-    if (url.hostname === 'localhost' || isLoopback(url.hostname)) {
-        throw new Error('token-server-url is required when server-url uses a local development server.');
-    }
-    if (!url.hostname.startsWith('api.') && !url.hostname.startsWith('api-')) {
-        throw new Error('token-server-url could not be derived from server-url; provide it explicitly.');
-    }
-    url.hostname = url.hostname.replace(/^api(?=[.-])/, 'sts');
-    return url.origin;
-}
-
 function safeMessage(value) {
     return String(value).replace(/[\r\n]+/g, ' ').trim();
 }
@@ -84,155 +71,78 @@ function mask(value) {
     if (value) process.stdout.write(`::add-mask::${commandValue(value)}\n`);
 }
 
-async function responseBody(response) {
-    const text = await response.text();
-    if (!text) return undefined;
-    try {
-        return JSON.parse(text);
-    } catch {
-        return text;
-    }
-}
-
-function errorDetail(body) {
-    if (typeof body === 'string') return safeMessage(body).slice(0, 1_000);
-    if (!body || typeof body !== 'object') return '';
-    const value = body.error_description ?? body.message ?? body.error;
-    return typeof value === 'string' ? safeMessage(value).slice(0, 1_000) : '';
-}
-
-async function fetchJson(fetchImpl, url, init) {
-    const response = await fetchImpl(url, {
-        ...init,
-        headers: { Accept: 'application/json', ...init.headers },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    const body = await responseBody(response);
-    if (!response.ok) {
-        const detail = errorDetail(body);
-        throw new HttpError(`Request failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`, response.status);
-    }
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        throw new Error('Vertesia returned an invalid JSON response.');
-    }
-    return body;
-}
-
-async function exchangeApiKey(fetchImpl, tokenServerUrl, apiKey) {
-    const result = await fetchJson(fetchImpl, `${tokenServerUrl}/token/issue`, {
-        method: 'POST',
-        headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-        },
-    });
-    if (typeof result.token !== 'string' || !result.token) {
-        throw new Error('Vertesia token service did not return an access token.');
-    }
-    return result.token;
-}
-
-function validateBuildStart(value) {
-    if (
-        typeof value.workflow_id !== 'string' ||
-        !value.workflow_id ||
-        typeof value.run_id !== 'string' ||
-        !value.run_id ||
-        typeof value.app_id !== 'string' ||
-        !value.app_id
-    ) {
-        throw new Error('Vertesia returned an invalid build-start response.');
-    }
-    return value;
-}
-
-function validateProgress(value) {
-    const statuses = new Set(['queued', 'resolving', 'building', 'completed', 'failed']);
-    if (!statuses.has(value.status) || typeof value.step !== 'string') {
-        throw new Error('Vertesia returned an invalid build-progress response.');
-    }
-    return value;
-}
-
+/** Request a build through GitHub. No GitHub credential is ever sent to Vertesia. */
 export async function publishVersion(config, dependencies = {}) {
     const fetchImpl = dependencies.fetch ?? globalThis.fetch;
     const sleep = dependencies.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     const now = dependencies.now ?? (() => Date.now());
     const onProgress = dependencies.onProgress ?? (() => {});
-
-    let accessToken = config.credential;
-    const exchange = async () => {
-        accessToken = await exchangeApiKey(fetchImpl, config.tokenServerUrl, config.credential);
-        dependencies.onAccessToken?.(accessToken);
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(config.repository)) {
+        throw new Error('repository must be a GitHub owner/name.');
+    }
+    const repositoryUrl = `${GITHUB_API_URL}/repos/${config.repository}`;
+    const request = async (url, init = {}) => {
+        const response = await fetchImpl(url, {
+            ...init,
+            redirect: 'error',
+            headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${config.credential}`,
+                'X-GitHub-Api-Version': '2022-11-28',
+                'Content-Type': 'application/json',
+            },
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new HttpError(`GitHub request failed with HTTP ${response.status}`, response.status);
+        return response.json();
     };
-    if (config.credential.startsWith('sk-') || config.credential.startsWith('pk-')) await exchange();
-
-    const authorizedRequest = async (url, init, retryAuth = true) => {
-        try {
-            return await fetchJson(fetchImpl, url, {
-                ...init,
-                headers: {
-                    ...init.headers,
-                    Authorization: `Bearer ${accessToken}`,
-                    'x-api-version': API_VERSION,
-                },
-            });
-        } catch (error) {
-            if (retryAuth && error instanceof HttpError && error.status === 401 && accessToken !== config.credential) {
-                await exchange();
-                return authorizedRequest(url, init, false);
-            }
-            throw error;
-        }
-    };
-
-    const buildUrl = `${config.serverUrl}/api/v1/apps/${encodeURIComponent(config.appId)}/builds`;
-    const started = validateBuildStart(
-        await authorizedRequest(buildUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                source_ref: config.commitSha,
-                source_ref_type: 'commit',
-                trigger: 'git_push',
-            }),
+    const deployment = await request(`${repositoryUrl}/deployments`, {
+        method: 'POST',
+        body: JSON.stringify({
+            ref: config.commitSha,
+            task: 'vertesia:publish-version',
+            auto_merge: false,
+            required_contexts: [],
+            environment: `vertesia-${config.appId}`,
+            transient_environment: true,
+            production_environment: false,
+            description: 'Build an immutable Vertesia app version',
+            payload: { vertesia: { app_id: config.appId, server_url: config.serverUrl } },
         }),
-    );
-
-    if (!config.waitForCompletion) return { ...started, status: 'queued' };
-
-    const progressUrl = `${buildUrl}/${encodeURIComponent(started.workflow_id)}/${encodeURIComponent(started.run_id)}/progress`;
+    });
+    if (!Number.isSafeInteger(deployment.id) || deployment.id <= 0 || deployment.sha !== config.commitSha) {
+        throw new Error('GitHub returned an invalid deployment or a different commit.');
+    }
+    const started = { deployment_id: deployment.id, app_id: config.appId, source_commit: deployment.sha, status: 'queued' };
+    if (!config.waitForCompletion) return started;
     const deadline = now() + config.timeoutSeconds * 1_000;
     let previousLabel = '';
-
-    while (now() <= deadline) {
-        let progress;
+    while (now() < deadline) {
+        let statuses;
         try {
-            progress = validateProgress(await authorizedRequest(progressUrl, { method: 'GET', headers: {} }));
+            statuses = await request(`${repositoryUrl}/deployments/${deployment.id}/statuses?per_page=1`);
         } catch (error) {
-            if (error instanceof HttpError && RETRYABLE_PROGRESS_STATUSES.has(error.status) && now() < deadline) {
-                onProgress({ status: 'queued', step: `progress temporarily unavailable (HTTP ${error.status})` });
-                await sleep(config.pollIntervalSeconds * 1_000);
-                continue;
-            }
-            throw error;
+            if (!(error instanceof HttpError) || !RETRYABLE_PROGRESS_STATUSES.has(error.status)) throw error;
+            await sleep(config.pollIntervalSeconds * 1_000);
+            continue;
         }
-
-        const label = `${progress.status}:${progress.step}`;
-        if (label !== previousLabel) {
-            onProgress(progress);
-            previousLabel = label;
+        if (!Array.isArray(statuses)) throw new Error('GitHub returned invalid deployment statuses.');
+        const latest = statuses[0];
+        const state = latest?.state ?? 'queued';
+        if (state !== previousLabel) {
+            onProgress({ status: state, step: latest?.description ?? 'Waiting for the Vertesia webhook' });
+            previousLabel = state;
         }
-        if (TERMINAL_STATUSES.has(progress.status)) {
-            if (progress.status === 'failed') {
-                throw new Error(`Version build failed: ${safeMessage(progress.error || progress.step)}`);
-            }
-            return { ...started, ...progress };
+        if (state === 'success') {
+            const version = /^Vertesia version: (\S+)$/.exec(latest.description ?? '')?.[1];
+            return { ...started, status: 'completed', version_id: version, app_url: latest.environment_url };
+        }
+        if (state === 'failure' || state === 'error' || state === 'inactive') {
+            throw new Error(`Version build failed: ${safeMessage(latest.description || state)}`);
         }
         await sleep(config.pollIntervalSeconds * 1_000);
     }
-
-    throw new Error(`Version build did not finish within ${config.timeoutSeconds} seconds.`);
+    throw new Error(`Version build did not finish within ${config.timeoutSeconds} seconds. Check the GitHub App webhook delivery and the app build in Vertesia.`);
 }
 
 async function setOutput(name, value) {
@@ -259,7 +169,7 @@ async function writeSummary(result) {
 }
 
 export async function runAction() {
-    const credential = input('api-key', true);
+    const credential = input('github-token', true);
     const appId = input('app-id', true);
     const commitSha = input('commit-sha') || (process.env.GITHUB_SHA || '').trim();
     if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commitSha)) {
@@ -267,10 +177,7 @@ export async function runAction() {
     }
 
     const serverUrl = normalizeServiceUrl(input('server-url', true), 'server-url');
-    const configuredTokenServerUrl = input('token-server-url');
-    const tokenServerUrl = configuredTokenServerUrl
-        ? normalizeServiceUrl(configuredTokenServerUrl, 'token-server-url')
-        : deriveTokenServerUrl(serverUrl);
+    const repository = (process.env.GITHUB_REPOSITORY || '').trim();
     const waitForCompletion = parseBoolean(input('wait-for-completion', true), 'wait-for-completion');
     const timeoutSeconds = parsePositiveInteger(input('timeout-seconds', true), 'timeout-seconds');
     const pollIntervalSeconds = parsePositiveInteger(
@@ -286,20 +193,18 @@ export async function runAction() {
             appId,
             commitSha,
             serverUrl,
-            tokenServerUrl,
+            repository,
             waitForCompletion,
             timeoutSeconds,
             pollIntervalSeconds,
         },
         {
-            onAccessToken: mask,
             onProgress: (progress) => log(`${progress.status}: ${progress.step}`),
         },
     );
 
     await Promise.all([
-        setOutput('workflow-id', result.workflow_id),
-        setOutput('run-id', result.run_id),
+        setOutput('deployment-id', result.deployment_id),
         setOutput('status', result.status),
         setOutput('version-id', result.version_id),
         setOutput('source-commit', result.source_commit),
@@ -307,7 +212,7 @@ export async function runAction() {
     ]);
     await writeSummary(result);
     if (result.status === 'completed') annotate('notice', `Published Vertesia app version ${result.version_id}.`);
-    else annotate('notice', `Started Vertesia app version build ${result.workflow_id}.`);
+    else annotate('notice', `Requested Vertesia app version build through GitHub deployment ${result.deployment_id}.`);
 }
 
 const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
