@@ -27,7 +27,8 @@ https://vertesia.github.io/appgen-github/relay/
 This action requests an immutable app version through a GitHub App webhook. It uses GitHub's
 built-in workflow token (`github.token`); **no Vertesia API key or user GitHub OAuth token is needed
 in CI**. GitHub sends a signed deployment event to Vertesia, which checks the app's recorded
-repository and installation, then builds the exact commit. The resulting version is not promoted.
+repository and installation, then builds the exact commit. By default it only creates a version. Set `alias` to create or move a deployment alias to the new version,
+or set `promote: true` to make it the current version.
 
 This requires a Vertesia deployment with GitHub deployment-webhook support. An older server that
 only supports the API-key action cannot process these requests.
@@ -43,6 +44,11 @@ permissions:
   contents: read
   deployments: write
 
+# Serialize publishes to the same app/alias so an older build cannot finish last and move it back.
+concurrency:
+  group: vertesia-customer-portal-staging
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -55,6 +61,8 @@ jobs:
           app-id: customer-portal
           server-url: https://api.us1.vertesia.io
           commit-sha: ${{ github.sha }}
+          alias: staging
+          # promote: true  # Optional: also make this the app's current version.
 
       - name: Show published version
         env:
@@ -68,6 +76,31 @@ Anyone authorized to create deployments in that repository can request a version
 app. Protect your workflow and publishing branches accordingly. This action disables GitHub's
 implicit auto-merge and required-context checks: run your required tests before invoking it.
 Do not run privileged publishing jobs against untrusted pull-request code.
+
+### Aliases and promotion
+
+`alias: staging` creates the alias if it does not exist, or moves it from its previous version to the
+newly built version. Use `alias: prod` for the same behavior on your production alias. Alias names
+contain 1–63 lowercase letters, numbers, or inner hyphens. An alias named `prod` is still just an
+alias: it does not automatically change the app's promoted/current version. Installations that
+follow the alias will resolve the new version; version-pinned installations remain pinned.
+
+Use `promote: true` to update the app's promoted/current version instead. Both inputs can be combined;
+the alias moves first, then promotion runs. These are separate operations: if promotion fails after
+the alias moved, the alias remains updated and the GitHub job fails. The built version is retained.
+The existing Vertesia deployment permission and lifecycle checks apply; CI does not gain staff-only
+permission to deploy public or Vertesia-visible apps.
+
+Both steps run only after a successful build. With the default `wait-for-completion: true`, success
+means the build **and all requested deployment operations** completed. With waiting disabled, the
+result is only `queued`; the deployment still runs on the server. `app-url` remains the immutable
+version URL. Deploy the matching server and worker before enabling these inputs.
+
+Use the same GitHub concurrency group for workflows publishing to the same app/alias (or the same
+app's current version), as in the example. Concurrent builds are otherwise applied in completion
+order. Cancelling a GitHub job does not cancel a build already accepted by Vertesia. After a timeout,
+check the deployment and alias in Studio before retrying; deployment operations are not automatically
+retried after an ambiguous error, and there is no automatic rollback.
 
 ### Administrator setup
 
@@ -100,7 +133,9 @@ App and secrets, not copies of another deployment's private key or client secret
 | `app-id` | Yes | | Connected App Builder app ID or unique name. |
 | `commit-sha` | No | `GITHUB_SHA` | Exact 40- or 64-character hexadecimal commit to build. |
 | `server-url` | No | `https://api.us1.vertesia.io` | Target Vertesia API origin; must match the receiving server or an allowed forwarding destination. |
-| `wait-for-completion` | No | `true` | Wait for GitHub deployment status to report the build result. |
+| `alias` | No | Unset | Create or move this alias to the successfully built version. |
+| `promote` | No | `false` | Promote the successfully built version as current. |
+| `wait-for-completion` | No | `true` | Wait for the build and requested alias/promotion result. |
 | `timeout-seconds` | No | `3600` | Maximum wait. |
 | `poll-interval-seconds` | No | `5` | Delay between GitHub deployment-status requests. |
 
@@ -109,7 +144,7 @@ App and secrets, not copies of another deployment's private key or client secret
 | Output | Description |
 | --- | --- |
 | `deployment-id` | GitHub deployment ID. |
-| `status` | `queued` when not waiting, otherwise `completed` after a successful build. |
+| `status` | `queued` when not waiting, otherwise `completed` after a successful build and requested deployment operations. |
 | `version-id` | Created version ID, available after completion. |
 | `source-commit` | Exact commit recorded by GitHub. |
 | `app-url` | Created version's browser URL, when available. |
@@ -118,7 +153,7 @@ App and secrets, not copies of another deployment's private key or client secret
 
 Remove `api-key`, `token-server-url` and the `VERTESIA_API_KEY` secret from workflows after migrating
 all their consumers. Add `deployments: write`. `deployment-id` replaces the old `workflow-id` and
-`run-id` action outputs; the build remains visible in App Builder. The action never promotes a version.
+`run-id` action outputs; the build remains visible in App Builder. Alias assignment and promotion are optional; leave `alias` unset and `promote: false` to retain build-only behavior.
 
 A queued request means GitHub accepted the deployment, not that Vertesia built it. If no status
 appears, check the App's recent webhook deliveries, destination allowlist, signing secret, and

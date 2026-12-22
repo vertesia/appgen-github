@@ -78,3 +78,22 @@ test('validates service origins', () => {
     assert.throws(() => normalizeServiceUrl('https://secret@api.example.test', 'server-url'), /credentials/);
     assert.throws(() => normalizeServiceUrl('http://api.example.test', 'server-url'), /HTTPS/);
 });
+
+for (const options of [{ alias: 'staging' }, { promote: true }, { alias: 'prod', promote: true }]) {
+    test(`includes requested deployment options in GitHub's signed payload: ${JSON.stringify(options)}`, async () => {
+        let body;
+        await publishVersion(config({ ...options, waitForCompletion: false }), {
+            fetch: async (_url, init) => { body = JSON.parse(init.body); return json({ id: 42, sha: SHA }); },
+        });
+        assert.deepEqual(body.payload.vertesia, {
+            app_id: 'my-app', server_url: 'https://api.example.test', ...options,
+        });
+    });
+}
+
+test('validates deployment options before creating a GitHub deployment', async () => {
+    for (const alias of ['', 'Production', '-prod', 'prod-', 'prod/staging', 'a'.repeat(64)]) {
+        await assert.rejects(publishVersion(config({ alias })), /alias must/);
+    }
+    await assert.rejects(publishVersion(config({ promote: 'false' })), /promote must/);
+});

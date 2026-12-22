@@ -80,6 +80,12 @@ export async function publishVersion(config, dependencies = {}) {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(config.repository)) {
         throw new Error('repository must be a GitHub owner/name.');
     }
+    if (config.alias !== undefined && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(config.alias)) {
+        throw new Error('alias must contain 1-63 lowercase letters, numbers, or inner hyphens.');
+    }
+    if (config.promote !== undefined && typeof config.promote !== 'boolean') {
+        throw new Error('promote must be true or false.');
+    }
     const repositoryUrl = `${GITHUB_API_URL}/repos/${config.repository}`;
     const request = async (url, init = {}) => {
         const response = await fetchImpl(url, {
@@ -107,7 +113,12 @@ export async function publishVersion(config, dependencies = {}) {
             transient_environment: true,
             production_environment: false,
             description: 'Build an immutable Vertesia app version',
-            payload: { vertesia: { app_id: config.appId, server_url: config.serverUrl } },
+            payload: { vertesia: {
+                app_id: config.appId,
+                server_url: config.serverUrl,
+                ...(config.alias ? { alias: config.alias } : {}),
+                ...(config.promote ? { promote: true } : {}),
+            } },
         }),
     });
     if (!Number.isSafeInteger(deployment.id) || deployment.id <= 0 || deployment.sha !== config.commitSha) {
@@ -138,7 +149,7 @@ export async function publishVersion(config, dependencies = {}) {
             return { ...started, status: 'completed', version_id: version, app_url: latest.environment_url };
         }
         if (state === 'failure' || state === 'error' || state === 'inactive') {
-            throw new Error(`Version build failed: ${safeMessage(latest.description || state)}`);
+            throw new Error(`Version build or deployment failed: ${safeMessage(latest.description || state)}`);
         }
         await sleep(config.pollIntervalSeconds * 1_000);
     }
@@ -178,6 +189,8 @@ export async function runAction() {
 
     const serverUrl = normalizeServiceUrl(input('server-url', true), 'server-url');
     const repository = (process.env.GITHUB_REPOSITORY || '').trim();
+    const alias = input('alias') || undefined;
+    const promote = parseBoolean(input('promote') || 'false', 'promote');
     const waitForCompletion = parseBoolean(input('wait-for-completion', true), 'wait-for-completion');
     const timeoutSeconds = parsePositiveInteger(input('timeout-seconds', true), 'timeout-seconds');
     const pollIntervalSeconds = parsePositiveInteger(
@@ -194,6 +207,8 @@ export async function runAction() {
             commitSha,
             serverUrl,
             repository,
+            alias,
+            promote,
             waitForCompletion,
             timeoutSeconds,
             pollIntervalSeconds,
