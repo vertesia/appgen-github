@@ -27,7 +27,7 @@ https://vertesia.github.io/appgen-github/relay/
 This action requests an immutable app version through a GitHub App webhook. It uses GitHub's
 built-in workflow token (`github.token`); **no Vertesia API key or user GitHub OAuth token is needed
 in CI**. GitHub sends a signed deployment event to Vertesia, which checks the app's recorded
-repository and installation, then builds the exact commit. By default it only creates a version. Set `alias` to create or move a deployment alias to the new version,
+repository name, numeric repository ID and installation, then builds the exact commit. By default it only creates a version. Set `alias` to create or move a deployment alias to the new version,
 or set `promote: true` to make it the current version.
 
 This requires a Vertesia deployment with GitHub deployment-webhook support. An older server that
@@ -116,6 +116,10 @@ Configure the GitHub App used by the target Vertesia deployment:
    to report build progress. If the same App supports interactive editing, it also needs Contents: write;
    CI checkout tokens are still restricted to read-only access to the one repository.
 5. Deploy the server and worker supporting this integration before switching existing workflows.
+6. In App Builder, connect a GitHub account that can access the app's repository. For an existing
+   connection, use **Check access** once after upgrading. A successful check records GitHub's numeric
+   repository ID; CI publishing is refused until this identity is verified. This is setup only:
+   the GitHub workflow still uses `github.token`, not the user's OAuth token.
 
 A GitHub App has one webhook URL. If it serves multiple Vertesia instances, configure the receiving
 instance with an explicit list of destination API origins using `appgen_github_app.webhook_targets`
@@ -160,6 +164,11 @@ appears, check the App's recent webhook deliveries, destination allowlist, signi
 server/worker rollout. GitHub does not automatically redeliver failed webhooks: redeliver from the
 App settings while the build authorization is active, or rerun the publishing step to request a new
 build. Duplicate deliveries of one deployment reuse the same build; they do not create another version.
+
+If a webhook returns `409` with “Check GitHub access in App Builder before publishing from CI”,
+complete the access check above, then redeliver the webhook within its authorization window or rerun
+the publishing step. A repository deleted and recreated with the same owner/name has a different
+numeric ID and does not inherit the original app's CI authorization.
 
 The build authorization lasts one hour, matching the server-side build timeout. An older delivery
 cannot restart an expired build. A rerun creates a new deployment and therefore a new build request.
